@@ -7,6 +7,46 @@ import ActivityLogger from "../utils/activityLogger.js";
 
 const router = express.Router();
 
+const addCostTaskMetadata = (results, tasks) =>
+  results.map((result, index) => {
+    const task = tasks[index];
+    const userId = (user) => user?._id?.toString();
+    const addUserId = (costUser, taskUser) =>
+      costUser && taskUser
+        ? { ...costUser, _id: userId(taskUser) }
+        : costUser;
+
+    return {
+      ...result,
+      clientName: task?.clientName || "",
+      clientGroup: task?.clientGroup || "",
+      workType: task?.workType || "",
+      status: task?.status || "",
+      priority: task?.priority || "",
+      dueDate: task?.dueDate || null,
+      customFields: task?.customFields || {},
+      assignedBy: addUserId(result.assignedBy, task?.assignedBy),
+      assignedTo: addUserId(result.assignedTo, task?.assignedTo),
+      firstVerifier: addUserId(result.firstVerifier, task?.verificationAssignedTo),
+      secondVerifier: addUserId(
+        result.secondVerifier,
+        task?.secondVerificationAssignedTo,
+      ),
+      thirdVerifier: addUserId(
+        result.thirdVerifier,
+        task?.thirdVerificationAssignedTo,
+      ),
+      fourthVerifier: addUserId(
+        result.fourthVerifier,
+        task?.fourthVerificationAssignedTo,
+      ),
+      fifthVerifier: addUserId(
+        result.fifthVerifier,
+        task?.fifthVerificationAssignedTo,
+      ),
+    };
+  });
+
 // Get all dates that should be red (all days except submitted and Sundays)
 router.get("/incomplete-dates", protect, async (req, res) => {
   try {
@@ -1173,7 +1213,7 @@ router.get("/task-costs", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -1323,7 +1363,7 @@ router.get("/task-costs/billed", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -1473,7 +1513,7 @@ router.get("/task-costs/unbilled", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -1626,7 +1666,7 @@ router.get("/task-costs/completed-billed", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -1779,7 +1819,7 @@ router.get("/task-costs/completed-unbilled", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -1927,7 +1967,7 @@ router.get("/task-costs/billed/user/:userId", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -2070,7 +2110,7 @@ router.get("/task-costs/unbilled/user/:userId", protect, async (req, res) => {
     }
 
     res.json({
-      tasks: result,
+      tasks: addCostTaskMetadata(result, tasks),
       pagination: {
         current: parseInt(page),
         pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -2216,7 +2256,7 @@ router.get(
       }
 
       res.json({
-        tasks: result,
+        tasks: addCostTaskMetadata(result, tasks),
         pagination: {
           current: parseInt(page),
           pages: Math.ceil(totalTasks / parseInt(limit)),
@@ -2363,7 +2403,7 @@ router.get(
       }
 
       res.json({
-        tasks: result,
+        tasks: addCostTaskMetadata(result, tasks),
         pagination: {
           current: parseInt(page),
           pages: Math.ceil(totalTasks / parseInt(limit)),

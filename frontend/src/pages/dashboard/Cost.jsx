@@ -10,8 +10,11 @@ import {
   ArrowDownTrayIcon,
 } from "@heroicons/react/24/outline";
 import { API_BASE_URL, saveTabState, fetchTabState } from "../../apiConfig";
+import EnhancedPDFColumnSelector from "../../components/EnhancedPDFColumnSelector";
+import FilterPopup from "../../components/FilterPopup";
 import jsPDF from "jspdf";
 import "jspdf-autotable";
+import * as XLSX from "xlsx";
 
 const Cost = () => {
   const { user, token } = useAuth();
@@ -29,6 +32,16 @@ const Cost = () => {
   const [taskDetails, setTaskDetails] = useState(null);
   const [taskTimeslots, setTaskTimeslots] = useState([]);
   const [taskDetailsLoading, setTaskDetailsLoading] = useState(false);
+  const [showPDFColumnSelector, setShowPDFColumnSelector] = useState(false);
+  const [isFilterPopupOpen, setIsFilterPopupOpen] = useState(false);
+  const [filterDraft, setFilterDraft] = useState([]);
+  const [costFilters, setCostFilters] = useState([]);
+  const [filterUsers, setFilterUsers] = useState([]);
+  const [clientNames, setClientNames] = useState([]);
+  const [clientGroups, setClientGroups] = useState([]);
+  const [workTypes, setWorkTypes] = useState([]);
+  const [priorities, setPriorities] = useState([]);
+  const [taskStatuses, setTaskStatuses] = useState([]);
 
   // Pagination state
   const [currentPage, setCurrentPage] = useState(1);
@@ -114,6 +127,28 @@ const Cost = () => {
     if (user && user.token && ["Admin", "Team Head"].includes(user?.role)) {
       fetchAllUsers();
     }
+  }, [user]);
+
+  useEffect(() => {
+    if (!user?.token) return;
+
+    const fetchFilterData = async (path, setter) => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/${path}`, {
+          headers: { Authorization: `Bearer ${user.token}` },
+        });
+        if (response.ok) setter(await response.json());
+      } catch (error) {
+        console.error(`Failed to load ${path}:`, error);
+      }
+    };
+
+    fetchFilterData("users/for-task-assignment", setFilterUsers);
+    fetchFilterData("tasks/unique/client-names", setClientNames);
+    fetchFilterData("tasks/unique/client-groups", setClientGroups);
+    fetchFilterData("tasks/unique/work-types", setWorkTypes);
+    fetchFilterData("priorities", setPriorities);
+    fetchFilterData("task-statuses", setTaskStatuses);
   }, [user]);
 
   // Load tab state (visible columns) on mount - separate for each tab
@@ -785,6 +820,225 @@ const Cost = () => {
     }
   };
 
+  const getFilteredCosts = () => {
+    if (!costFilters.length) return costs;
+
+    return costs.filter((task) => {
+      const getTaskValue = (column) => {
+        return column.split(".").reduce((value, key) => value?.[key], task);
+      };
+
+      let result = null;
+      costFilters.forEach((filter, index) => {
+        const { column, operator, value, logic } = filter;
+        const taskValue = getTaskValue(column);
+        let filterResult;
+
+        if (operator === "any_of" && Array.isArray(value)) {
+          filterResult =
+            value.includes(String(taskValue)) || value.includes(taskValue?._id);
+        } else if (taskValue === undefined || taskValue === null) {
+          filterResult = operator === "is_empty";
+        } else {
+          switch (operator) {
+            case "is":
+              if (column === "assignedTo" || column === "assignedBy") {
+                filterResult = taskValue._id === value;
+              } else if (column === "dueDate") {
+                filterResult = value
+                  ? new Date(taskValue).toDateString() ===
+                    new Date(value).toDateString()
+                  : false;
+              } else {
+                filterResult = String(taskValue) === String(value);
+              }
+              break;
+            case "is_not":
+              if (column === "assignedTo" || column === "assignedBy") {
+                filterResult = taskValue._id !== value;
+              } else if (column === "dueDate") {
+                filterResult =
+                  !value ||
+                  new Date(taskValue).toDateString() !==
+                    new Date(value).toDateString();
+              } else {
+                filterResult = String(taskValue) !== String(value);
+              }
+              break;
+            case "before":
+              filterResult =
+                column === "dueDate" && value
+                  ? new Date(taskValue) < new Date(value)
+                  : false;
+              break;
+            case "after":
+              filterResult =
+                column === "dueDate" && value
+                  ? new Date(taskValue) > new Date(value)
+                  : false;
+              break;
+            case "on_or_before":
+              filterResult =
+                column === "dueDate" && value
+                  ? new Date(taskValue) <= new Date(value)
+                  : false;
+              break;
+            case "on_or_after":
+              filterResult =
+                column === "dueDate" && value
+                  ? new Date(taskValue) >= new Date(value)
+                  : false;
+              break;
+            case "between":
+              filterResult =
+                column === "dueDate" && value?.startDate && value?.endDate
+                  ? new Date(taskValue) >= new Date(value.startDate) &&
+                    new Date(taskValue) <= new Date(value.endDate)
+                  : false;
+              break;
+            case "contains":
+              filterResult = String(taskValue)
+                .toLowerCase()
+                .includes(String(value).toLowerCase());
+              break;
+            case "does_not_contain":
+              filterResult = !String(taskValue)
+                .toLowerCase()
+                .includes(String(value).toLowerCase());
+              break;
+            case "is_empty":
+              filterResult = taskValue === "" || taskValue === null;
+              break;
+            case "is_not_empty":
+              filterResult = taskValue !== "" && taskValue !== null;
+              break;
+            default:
+              filterResult = true;
+          }
+        }
+
+        if (index === 0) {
+          result = filterResult;
+        } else if (logic === "OR" || logic === "ANY_OF") {
+          result = result || filterResult;
+        } else {
+          result = result && filterResult;
+        }
+      });
+
+      return result;
+    });
+  };
+
+  const filteredCosts = getFilteredCosts();
+  const displayedTaskTotal = costFilters.length
+    ? filteredCosts.length
+    : totalTasks;
+
+  const getExportCellValue = (task, columnId) => {
+    const userColumnIds = [
+      "assignedBy",
+      "assignedTo",
+      "firstVerifier",
+      "secondVerifier",
+      "thirdVerifier",
+      "fourthVerifier",
+      "fifthVerifier",
+    ];
+
+    if (columnId === "taskTitle") return task.title || "";
+    if (userColumnIds.includes(columnId)) {
+      const user = task[columnId];
+      return user
+        ? `${user.name || ""} (${user.hours || 0} hr | ₹${Number(user.cost || 0).toFixed(2)})`
+        : "";
+    }
+    if (columnId === "guides") {
+      return (task.guides || [])
+        .map(
+          (guide) =>
+            `${guide.name || ""} (${guide.hours || 0} hr | ₹${Number(guide.cost || 0).toFixed(2)})`,
+        )
+        .join("\n");
+    }
+    if (columnId === "totalCost") {
+      return calculateUniqueUserCost(task).toFixed(2);
+    }
+    return "";
+  };
+
+  const handleDownloadCostPDF = (
+    selectedColumns,
+    fontSize = 10,
+    fontFamily = "tahoma",
+  ) => {
+    const selectedColumnDefs = selectedColumns
+      .map((columnId) => ALL_COLUMNS.find((column) => column.id === columnId))
+      .filter(Boolean);
+    const doc = new jsPDF({
+      orientation: selectedColumnDefs.length > 5 ? "landscape" : "portrait",
+      unit: "pt",
+      format: "a4",
+    });
+
+    try {
+      doc.setFont(fontFamily);
+    } catch {
+      doc.setFont("helvetica");
+    }
+
+    doc.setFontSize(fontSize + 4);
+    doc.text("Cost Management Report", 24, 28);
+    doc.autoTable({
+      head: [selectedColumnDefs.map((column) => column.label)],
+      body: filteredCosts.map((task) =>
+        selectedColumnDefs.map((column) => getExportCellValue(task, column.id)),
+      ),
+      startY: 44,
+      theme: "striped",
+      margin: { left: 24, right: 24, top: 44, bottom: 24 },
+      styles: {
+        fontSize,
+        font: fontFamily,
+        cellPadding: 4,
+        overflow: "linebreak",
+      },
+      headStyles: {
+        fontSize: fontSize + 1,
+        font: fontFamily,
+        fillColor: [33, 111, 182],
+        textColor: 255,
+      },
+    });
+
+    doc.save(`costs_${activeTab}.pdf`);
+    toast.success("PDF downloaded successfully!");
+  };
+
+  const handleDownloadCostExcel = (selectedColumns) => {
+    try {
+      const excelData = filteredCosts.map((task) =>
+        Object.fromEntries(
+          selectedColumns.map((column) => [
+            column.label,
+            getExportCellValue(task, column.id),
+          ]),
+        ),
+      );
+      const workbook = XLSX.utils.book_new();
+      const worksheet = XLSX.utils.json_to_sheet(excelData);
+      worksheet["!cols"] = selectedColumns.map((column) => ({
+        wch: Math.max(column.label.length, 15),
+      }));
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Costs");
+      XLSX.writeFile(workbook, `costs_${activeTab}.xlsx`);
+      toast.success("Excel file downloaded successfully!");
+    } catch (error) {
+      console.error("Error generating cost Excel file:", error);
+      toast.error("Failed to generate Excel file");
+    }
+  };
+
   const handleSearch = (e) => {
     e.preventDefault();
     // Search is now handled automatically by useEffect
@@ -882,6 +1136,49 @@ const Cost = () => {
       u.firstName.toLowerCase().includes(userSearch.toLowerCase()) ||
       u.lastName.toLowerCase().includes(userSearch.toLowerCase()) ||
       u.email.toLowerCase().includes(userSearch.toLowerCase()),
+  );
+
+  const costFilterControl = (
+    <div className="relative">
+      <button
+        className="flex items-center space-x-2 px-3 py-2 border border-gray-300 rounded-md bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 text-sm"
+        onClick={() => {
+          setFilterDraft([...costFilters]);
+          setIsFilterPopupOpen(true);
+        }}
+        type="button"
+      >
+        <span>Filter</span>
+        {costFilters.length > 0 && (
+          <span className="bg-blue-100 text-blue-800 text-xs font-semibold ml-2 px-2.5 py-0.5 rounded-full">
+            {costFilters.length}
+          </span>
+        )}
+      </button>
+      <FilterPopup
+        isOpen={isFilterPopupOpen}
+        onClose={() => setIsFilterPopupOpen(false)}
+        filters={filterDraft}
+        setFilters={(filters) => {
+          setFilterDraft(filters);
+          if (filters.length < filterDraft.length) {
+            setCostFilters(filters);
+          } else if (
+            filters.length > 0 &&
+            filters.every((filter) => filter.saved)
+          ) {
+            setCostFilters(filters);
+          }
+        }}
+        users={filterUsers}
+        clientNames={clientNames}
+        clientGroups={clientGroups}
+        workTypes={workTypes}
+        priorities={priorities}
+        taskStatuses={taskStatuses}
+        customColumns={[]}
+      />
+    </div>
   );
 
   const formatTime = (minutes) => {
@@ -1413,7 +1710,19 @@ const Cost = () => {
 
   return (
     <div className="p-6 max-w-7xl mx-auto">
-      <h1 className="text-3xl font-bold mb-6">Cost Management</h1>
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="text-3xl font-bold">Cost Management</h1>
+        {activeTab !== "userRates" && (
+          <button
+            onClick={() => setShowPDFColumnSelector(true)}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
+            title="Download cost report"
+          >
+            <ArrowDownTrayIcon className="w-5 h-5" />
+            Download Report
+          </button>
+        )}
+      </div>
 
       {/* Tab Navigation */}
       <div className="border-b border-gray-200 mb-6">
@@ -1496,11 +1805,13 @@ const Cost = () => {
             <h2 className="text-2xl font-bold">Billed Tasks Costing</h2>
             {totalTasks > 0 && (
               <div className="text-sm text-gray-600">
-                Total Tasks: <span className="font-semibold">{totalTasks}</span>
+                Total Tasks:{" "}
+                <span className="font-semibold">{displayedTaskTotal}</span>
               </div>
             )}
           </div>
           <div className="mb-4 flex items-center gap-2">
+            {costFilterControl}
             <div className="relative">
               <MagnifyingGlassIcon className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
               <input
@@ -1686,7 +1997,7 @@ const Cost = () => {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-100">
-                  {costLoading && costs.length === 0 ? (
+                  {costLoading && filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -1695,7 +2006,7 @@ const Cost = () => {
                         Loading...
                       </td>
                     </tr>
-                  ) : costs.length === 0 ? (
+                  ) : filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -1706,7 +2017,7 @@ const Cost = () => {
                     </tr>
                   ) : (
                     <>
-                      {costs.map((task) => (
+                      {filteredCosts.map((task) => (
                         <tr key={task.taskId} className="hover:bg-gray-50">
                           {ALL_COLUMNS.filter((col) =>
                             getCurrentVisibleColumns().includes(col.id),
@@ -1738,9 +2049,9 @@ const Cost = () => {
               ></div>
 
               {/* Load more info */}
-              {costs.length > 0 && (
+              {filteredCosts.length > 0 && (
                 <div className="mt-4 text-center text-sm text-gray-500">
-                  Showing {costs.length} of {totalTasks} tasks
+                  Showing {filteredCosts.length} of {displayedTaskTotal} tasks
                 </div>
               )}
             </div>
@@ -1755,11 +2066,13 @@ const Cost = () => {
             <h2 className="text-2xl font-bold">Unbilled Task Costing</h2>
             {totalTasks > 0 && (
               <div className="text-sm text-gray-600">
-                Total Tasks: <span className="font-semibold">{totalTasks}</span>
+                Total Tasks:{" "}
+                <span className="font-semibold">{displayedTaskTotal}</span>
               </div>
             )}
           </div>
           <div className="mb-4 flex items-center gap-2">
+            {costFilterControl}
             <div className="relative">
               <MagnifyingGlassIcon className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
               <input
@@ -1945,7 +2258,7 @@ const Cost = () => {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-100">
-                  {costLoading && costs.length === 0 ? (
+                  {costLoading && filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -1954,7 +2267,7 @@ const Cost = () => {
                         Loading...
                       </td>
                     </tr>
-                  ) : costs.length === 0 ? (
+                  ) : filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -1965,7 +2278,7 @@ const Cost = () => {
                     </tr>
                   ) : (
                     <>
-                      {costs.map((task) => (
+                      {filteredCosts.map((task) => (
                         <tr key={task.taskId} className="hover:bg-gray-50">
                           {ALL_COLUMNS.filter((col) =>
                             getCurrentVisibleColumns().includes(col.id),
@@ -1997,9 +2310,9 @@ const Cost = () => {
               ></div>
 
               {/* Load more info */}
-              {costs.length > 0 && (
+              {filteredCosts.length > 0 && (
                 <div className="mt-4 text-center text-sm text-gray-500">
-                  Showing {costs.length} of {totalTasks} tasks
+                  Showing {filteredCosts.length} of {displayedTaskTotal} tasks
                 </div>
               )}
             </div>
@@ -2016,11 +2329,13 @@ const Cost = () => {
             </h2>
             {totalTasks > 0 && (
               <div className="text-sm text-gray-600">
-                Total Tasks: <span className="font-semibold">{totalTasks}</span>
+                Total Tasks:{" "}
+                <span className="font-semibold">{displayedTaskTotal}</span>
               </div>
             )}
           </div>
           <div className="mb-4 flex items-center gap-2">
+            {costFilterControl}
             <div className="relative">
               <MagnifyingGlassIcon className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
               <input
@@ -2206,7 +2521,7 @@ const Cost = () => {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-100">
-                  {costLoading && costs.length === 0 ? (
+                  {costLoading && filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -2215,7 +2530,7 @@ const Cost = () => {
                         Loading...
                       </td>
                     </tr>
-                  ) : costs.length === 0 ? (
+                  ) : filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -2226,7 +2541,7 @@ const Cost = () => {
                     </tr>
                   ) : (
                     <>
-                      {costs.map((task) => (
+                      {filteredCosts.map((task) => (
                         <tr key={task.taskId} className="hover:bg-gray-50">
                           {ALL_COLUMNS.filter((col) =>
                             getCurrentVisibleColumns().includes(col.id),
@@ -2258,9 +2573,9 @@ const Cost = () => {
               ></div>
 
               {/* Load more info */}
-              {costs.length > 0 && (
+              {filteredCosts.length > 0 && (
                 <div className="mt-4 text-center text-sm text-gray-500">
-                  Showing {costs.length} of {totalTasks} tasks
+                  Showing {filteredCosts.length} of {displayedTaskTotal} tasks
                 </div>
               )}
             </div>
@@ -2277,11 +2592,13 @@ const Cost = () => {
             </h2>
             {totalTasks > 0 && (
               <div className="text-sm text-gray-600">
-                Total Tasks: <span className="font-semibold">{totalTasks}</span>
+                Total Tasks:{" "}
+                <span className="font-semibold">{displayedTaskTotal}</span>
               </div>
             )}
           </div>
           <div className="mb-4 flex items-center gap-2">
+            {costFilterControl}
             <div className="relative">
               <MagnifyingGlassIcon className="w-5 h-5 absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400" />
               <input
@@ -2467,7 +2784,7 @@ const Cost = () => {
                   </tr>
                 </thead>
                 <tbody className="bg-white divide-y divide-gray-100">
-                  {costLoading && costs.length === 0 ? (
+                  {costLoading && filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -2476,7 +2793,7 @@ const Cost = () => {
                         Loading...
                       </td>
                     </tr>
-                  ) : costs.length === 0 ? (
+                  ) : filteredCosts.length === 0 ? (
                     <tr>
                       <td
                         colSpan={getCurrentVisibleColumns().length}
@@ -2487,7 +2804,7 @@ const Cost = () => {
                     </tr>
                   ) : (
                     <>
-                      {costs.map((task) => (
+                      {filteredCosts.map((task) => (
                         <tr key={task.taskId} className="hover:bg-gray-50">
                           {ALL_COLUMNS.filter((col) =>
                             getCurrentVisibleColumns().includes(col.id),
@@ -2519,9 +2836,9 @@ const Cost = () => {
               ></div>
 
               {/* Load more info */}
-              {costs.length > 0 && (
+              {filteredCosts.length > 0 && (
                 <div className="mt-4 text-center text-sm text-gray-500">
-                  Showing {costs.length} of {totalTasks} tasks
+                  Showing {filteredCosts.length} of {displayedTaskTotal} tasks
                 </div>
               )}
             </div>
@@ -2635,6 +2952,14 @@ const Cost = () => {
           </div>
         </div>
       )}
+
+      <EnhancedPDFColumnSelector
+        isOpen={showPDFColumnSelector}
+        onClose={() => setShowPDFColumnSelector(false)}
+        onDownload={handleDownloadCostPDF}
+        onDownloadExcel={handleDownloadCostExcel}
+        availableColumns={ALL_COLUMNS}
+      />
 
       {/* Task Detail Modal */}
       <TaskDetailModal />
