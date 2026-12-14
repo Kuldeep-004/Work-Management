@@ -482,7 +482,7 @@ const FullDashboard = () => {
     return () => {
       isMounted = false;
     };
-  }, [user]);
+  }, [user?.token]);
 
   // Fetch custom columns
   useEffect(() => {

@@ -36,6 +36,44 @@ function validateTabKey(tabKey) {
   }
 }
 
+// A stored tab must at least be an object with a stable id
+function isUsableTab(tab) {
+  return (
+    tab &&
+    typeof tab === "object" &&
+    !Array.isArray(tab) &&
+    tab.id !== undefined &&
+    tab.id !== null
+  );
+}
+
+// Older builds of the tabstate PATCH routes could create partial tab objects
+// such as { id } or { id, columnOrder }. Those crash the Tasks page while it
+// migrates saved tabs, which then falls back to a single default tab. Fill the
+// required collections in so a damaged tab can never break the page.
+function normalizeTabShape(tab) {
+  if (!isUsableTab(tab)) return tab;
+  const safe = { ...tab };
+  if (!Array.isArray(safe.visibleColumns)) safe.visibleColumns = [];
+  if (!Array.isArray(safe.columnOrder)) safe.columnOrder = [];
+  if (!Array.isArray(safe.filters)) safe.filters = [];
+  if (
+    !safe.columnWidths ||
+    typeof safe.columnWidths !== "object" ||
+    Array.isArray(safe.columnWidths)
+  ) {
+    safe.columnWidths = {};
+  }
+  return safe;
+}
+
+function normalizeStateTabs(state) {
+  if (!state || typeof state !== "object" || !Array.isArray(state.tabs)) {
+    return state;
+  }
+  return { ...state, tabs: state.tabs.map(normalizeTabShape) };
+}
+
 // Get all users
 router.get("/", protect, async (req, res) => {
   try {
@@ -582,7 +620,7 @@ router.get("/user-tab-state/:tabKey", protect, async (req, res) => {
     const { tabKey } = req.params;
     validateTabKey(tabKey);
     const stateDoc = await UserTabState.findOne({ user: req.user._id, tabKey });
-    res.json(stateDoc ? stateDoc.state : {});
+    res.json(normalizeStateTabs(stateDoc ? stateDoc.state : {}));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -594,46 +632,155 @@ router.post("/user-tab-state/:tabKey", protect, async (req, res) => {
     const { tabKey } = req.params;
     validateTabKey(tabKey);
     const { state } = req.body;
-    if (typeof state !== "object") {
+    if (!state || typeof state !== "object" || Array.isArray(state)) {
       return res.status(400).json({ message: "State must be an object" });
     }
 
-    // Get existing state to preserve taskOrder and groupOrder
+    // Get the state we already have for this user/tabKey
     const existing = await UserTabState.findOne({ user: req.user._id, tabKey });
+    const existingState =
+      existing && existing.state && typeof existing.state === "object"
+        ? existing.state
+        : {};
+    const existingTabs = Array.isArray(existingState.tabs)
+      ? existingState.tabs.filter(isUsableTab)
+      : [];
 
-    // Merge new state with existing state, preserving taskOrder and groupOrder for each tab
-    if (
-      existing &&
-      existing.state &&
-      Array.isArray(existing.state.tabs) &&
-      Array.isArray(state.tabs)
-    ) {
-      // Create a map of existing tabs by id for quick lookup
+    // Keep top-level fields the client did not send (rowOrder, columns, ...)
+    const nextState = { ...existingState, ...state };
+
+    // ---------------------------------------------------------------------
+    // Tabs are ADDITIVE on this route. A tab is only ever removed by
+    // DELETE /tabstate/deleteTab, which the UI calls when the user explicitly
+    // closes a tab. This makes it impossible for this route to wipe tabs:
+    //
+    //  - the frontend falls back to one freshly created default tab whenever
+    //    it cannot load the saved state (network error, server restart,
+    //    timeout, cold start, old build, ...)
+    //  - a second browser window / phone can still hold a stale (shorter)
+    //    tab list and autosave it
+    //  - partial writes (only rowOrder / only columns) carry no tabs at all
+    //
+    // All of these used to replace the whole array and silently delete tabs.
+    // Now any tab that is missing from the payload is kept, and tabs sent by
+    // the client are updated in place.
+    // ---------------------------------------------------------------------
+    const incomingTabs = Array.isArray(state.tabs)
+      ? state.tabs.filter(isUsableTab)
+      : null;
+
+    // ---------------------------------------------------------------------
+    // Bulk-delete tripwire. The UI can only close ONE tab at a time, so any
+    // payload that drops more than one stored tab is a bug (failed load,
+    // stale second window, broken build, ...). Reject the whole write instead
+    // of guessing. Tabs are only removed by DELETE /tabstate/deleteTab, one
+    // tab per request.
+    // ---------------------------------------------------------------------
+    if (incomingTabs && existingTabs.length > 0) {
+      const incomingTabIds = new Set(incomingTabs.map((tab) => String(tab.id)));
+      const removedTabIds = existingTabs
+        .filter((tab) => !incomingTabIds.has(String(tab.id)))
+        .map((tab) => String(tab.id));
+
+      if (removedTabIds.length > 1) {
+        console.warn(
+          `Refused tab-state write for user ${req.user._id} (${tabKey}): ` +
+            `it would delete ${removedTabIds.length} tabs ` +
+            `(${removedTabIds.join(", ")}). Only one tab can be closed at a time.`,
+        );
+        return res.status(409).json({
+          message: "Refusing to delete more than one tab in a single request",
+          removedTabIds,
+        });
+      }
+    }
+
+    if (incomingTabs === null) {
+      // Partial state (no tabs field): never touch the stored tabs
+      if (existingTabs.length > 0) {
+        nextState.tabs = existingTabs;
+      } else if (state.tabs !== undefined) {
+        // tabs was sent but is not an array - drop it, never store garbage
+        delete nextState.tabs;
+      }
+    } else {
+      // The "load failed -> single default tab" fallback always sends exactly
+      // one tab whose id was never stored. Recognise it and ignore it, so the
+      // real tabs are not only kept but no junk tab is added either.
+      let tabsToApply = incomingTabs;
+      if (incomingTabs.length === 1 && existingTabs.length > 0) {
+        const onlyId = String(incomingTabs[0].id);
+        const isKnown = existingTabs.some((tab) => String(tab.id) === onlyId);
+        if (!isKnown) {
+          console.warn(
+            `Ignored fallback tab-state write for user ${req.user._id} (${tabKey}): single unknown tab "${onlyId}"`,
+          );
+          tabsToApply = [];
+        }
+      }
+
+      // Incoming wins for tab content, duplicates are ignored
+      const seenTabIds = new Set();
+      const mergedTabs = [];
+      tabsToApply.forEach((tab) => {
+        const id = String(tab.id);
+        if (seenTabIds.has(id)) return;
+        seenTabIds.add(id);
+        mergedTabs.push(tab);
+      });
+
       const existingTabsMap = new Map();
-      existing.state.tabs.forEach((tab) => {
-        if (tab.id) {
-          existingTabsMap.set(tab.id, tab);
-        }
+      existingTabs.forEach((tab) => existingTabsMap.set(String(tab.id), tab));
+
+      nextState.tabs = mergedTabs.map((tab) => {
+        const existingTab = existingTabsMap.get(String(tab.id));
+        if (!existingTab) return tab;
+        // Preserve taskOrder/groupOrder, which are written by other routes
+        return {
+          ...tab,
+          taskOrder: existingTab.taskOrder || tab.taskOrder,
+          groupOrder: existingTab.groupOrder || tab.groupOrder,
+        };
       });
 
-      // Merge each new tab with its existing counterpart to preserve taskOrder and groupOrder
-      state.tabs = state.tabs.map((newTab) => {
-        const existingTab = existingTabsMap.get(newTab.id);
-        if (existingTab) {
-          // Preserve taskOrder and groupOrder from existing tab
-          return {
-            ...newTab,
-            taskOrder: existingTab.taskOrder || newTab.taskOrder,
-            groupOrder: existingTab.groupOrder || newTab.groupOrder,
-          };
-        }
-        return newTab;
+      // Tabs the client did not know about are kept, never dropped
+      existingTabs.forEach((tab) => {
+        const id = String(tab.id);
+        if (seenTabIds.has(id)) return;
+        seenTabIds.add(id);
+        nextState.tabs.push(tab);
       });
+
+      if (nextState.tabs.length === 0) {
+        return res
+          .status(400)
+          .json({ message: "State must contain at least one valid tab" });
+      }
+    }
+
+    // Keep activeTabId pointing at a tab that actually exists
+    if (Array.isArray(nextState.tabs) && nextState.tabs.length > 0) {
+      nextState.tabs = nextState.tabs.map(normalizeTabShape);
+      const findTab = (id) =>
+        nextState.tabs.find((tab) => String(tab.id) === String(id));
+
+      const incomingActive =
+        state.activeTabId !== undefined ? findTab(state.activeTabId) : null;
+      const storedActive =
+        existingState.activeTabId !== undefined
+          ? findTab(existingState.activeTabId)
+          : null;
+
+      nextState.activeTabId = (
+        incomingActive ||
+        storedActive ||
+        nextState.tabs[0]
+      ).id;
     }
 
     const updated = await UserTabState.findOneAndUpdate(
       { user: req.user._id, tabKey },
-      { state },
+      { state: nextState },
       { upsert: true, new: true, setDefaultsOnInsert: true },
     );
     res.json(updated.state);
@@ -666,21 +813,21 @@ router.patch("/tabstate/taskOrder", protect, async (req, res) => {
       userTabState.state.tabs = [];
     }
 
-    // Find or create tab object
+    // Find the tab. Never create a partial tab object here: a tab that only
+    // has { id } crashes the Tasks page migration on load and used to lead to
+    // the whole tab list being reset to a single default tab.
     let tabObj;
     if (tabId) {
-      tabObj = userTabState.state.tabs.find((t) => t.id == tabId);
+      tabObj = userTabState.state.tabs.find(
+        (t) => String(t.id) === String(tabId),
+      );
       if (!tabObj) {
-        tabObj = { id: tabId };
-        userTabState.state.tabs.push(tabObj);
+        return res.status(404).json({ message: "Tab not found" });
       }
+    } else if (userTabState.state.tabs.length > 0) {
+      tabObj = userTabState.state.tabs[0];
     } else {
-      if (userTabState.state.tabs.length === 0) {
-        tabObj = { id: "default" };
-        userTabState.state.tabs.push(tabObj);
-      } else {
-        tabObj = userTabState.state.tabs[0];
-      }
+      return res.status(400).json({ message: "tabId is required" });
     }
 
     // Store taskOrder and groupOrder in the tab object
@@ -721,21 +868,21 @@ router.patch("/tabstate/columnOrder", protect, async (req, res) => {
     if (!userTabState.state) userTabState.state = {};
     if (tabKey === "billedTasks" || tabKey === "unbilledTasks") {
       userTabState.state.columnOrder = columnOrder;
-      // Remove tabs array if it exists
-      if (userTabState.state.tabs) delete userTabState.state.tabs;
+      // Never drop tabs here. This route is not a deletion endpoint, so a
+      // legacy tabs array (if any) is left untouched.
       userTabState.markModified("state.columnOrder");
     } else {
       // Initialize state if it doesn't exist
       if (!userTabState.state.tabs) userTabState.state.tabs = [];
-      // Find the tab or create it if it doesn't exist
-      const tabIndex = userTabState.state.tabs.findIndex((t) => t.id === tabId);
-      if (tabIndex >= 0) {
-        // Update existing tab
-        userTabState.state.tabs[tabIndex].columnOrder = columnOrder;
-      } else {
-        // Add new tab
-        userTabState.state.tabs.push({ id: tabId, columnOrder });
+      // Find the tab. Do not create a partial tab object when it is missing:
+      // a tab that only has { id, columnOrder } breaks the UI on load.
+      const tabIndex = userTabState.state.tabs.findIndex(
+        (t) => String(t.id) === String(tabId),
+      );
+      if (tabIndex === -1) {
+        return res.status(404).json({ message: "Tab not found" });
       }
+      userTabState.state.tabs[tabIndex].columnOrder = columnOrder;
     }
     await userTabState.save();
     res.json({ success: true, columnOrder });
@@ -763,7 +910,9 @@ router.get("/tabstate/columnOrder", protect, async (req, res) => {
     ) {
       let tabObj;
       if (tabId) {
-        tabObj = userTabState.state.tabs.find((t) => t.id == tabId);
+        tabObj = userTabState.state.tabs.find(
+          (t) => String(t.id) === String(tabId),
+        );
       }
       if (!tabObj) {
         tabObj = userTabState.state.tabs[0];
@@ -796,7 +945,9 @@ router.get("/tabstate/taskOrder", protect, async (req, res) => {
     ) {
       let tabObj;
       if (tabId) {
-        tabObj = userTabState.state.tabs.find((t) => t.id == tabId);
+        tabObj = userTabState.state.tabs.find(
+          (t) => String(t.id) === String(tabId),
+        );
       }
       if (!tabObj) {
         tabObj = userTabState.state.tabs[0];
@@ -846,21 +997,21 @@ router.patch("/tabstate/groupOrder", protect, async (req, res) => {
       userTabState.state.tabs = [];
     }
 
-    // Find or create tab object
+    // Find the tab. Never create a partial tab object here: a tab that only
+    // has { id } crashes the Tasks page migration on load and used to lead to
+    // the whole tab list being reset to a single default tab.
     let tabObj;
     if (tabId) {
-      tabObj = userTabState.state.tabs.find((t) => t.id == tabId);
+      tabObj = userTabState.state.tabs.find(
+        (t) => String(t.id) === String(tabId),
+      );
       if (!tabObj) {
-        tabObj = { id: tabId };
-        userTabState.state.tabs.push(tabObj);
+        return res.status(404).json({ message: "Tab not found" });
       }
+    } else if (userTabState.state.tabs.length > 0) {
+      tabObj = userTabState.state.tabs[0];
     } else {
-      if (userTabState.state.tabs.length === 0) {
-        tabObj = { id: "default" };
-        userTabState.state.tabs.push(tabObj);
-      } else {
-        tabObj = userTabState.state.tabs[0];
-      }
+      return res.status(400).json({ message: "tabId is required" });
     }
 
     // Store groupOrder in the tab object
@@ -892,7 +1043,9 @@ router.get("/tabstate/groupOrder", protect, async (req, res) => {
     ) {
       let tabObj;
       if (tabId) {
-        tabObj = userTabState.state.tabs.find((t) => t.id == tabId);
+        tabObj = userTabState.state.tabs.find(
+          (t) => String(t.id) === String(tabId),
+        );
       }
       if (!tabObj) {
         tabObj = userTabState.state.tabs[0];
@@ -929,12 +1082,56 @@ router.delete("/tabstate/deleteTab", protect, async (req, res) => {
 
     if (!userTabState.state) userTabState.state = {};
 
-    // Remove the tab from the tabs array if it exists
+    // Remove exactly one tab. This is the ONLY endpoint allowed to delete a
+    // tab, and it may never delete more than one per request:
+    //  - 0 matches  -> nothing to do (idempotent, e.g. a retried request)
+    //  - >1 matches -> corrupted/duplicated tab ids, refuse instead of wiping
+    //  - 1 match    -> delete it, but never the last remaining tab
     if (Array.isArray(userTabState.state.tabs)) {
-      userTabState.state.tabs = userTabState.state.tabs.filter(
-        (tab) => tab.id !== tabId,
+      const matchingIndexes = [];
+      userTabState.state.tabs.forEach((tab, index) => {
+        if (String(tab.id) === String(tabId)) matchingIndexes.push(index);
+      });
+
+      if (matchingIndexes.length > 1) {
+        console.warn(
+          `Refused tab delete for user ${userId} (${tabKey}): tabId "${tabId}" ` +
+            `matches ${matchingIndexes.length} stored tabs`,
+        );
+        return res.status(400).json({
+          message: "Refusing to delete more than one tab in a single request",
+        });
+      }
+
+      if (matchingIndexes.length === 0) {
+        return res.json({
+          success: true,
+          message: "Tab not found, nothing to delete",
+        });
+      }
+
+      if (userTabState.state.tabs.length === 1) {
+        return res
+          .status(400)
+          .json({ message: "Cannot delete the last remaining tab" });
+      }
+
+      const remainingTabs = userTabState.state.tabs.filter(
+        (_tab, index) => index !== matchingIndexes[0],
       );
+
+      userTabState.state.tabs = remainingTabs;
+
+      // Keep activeTabId pointing at a tab that still exists
+      const activeStillExists = remainingTabs.some(
+        (tab) => String(tab.id) === String(userTabState.state.activeTabId),
+      );
+      if (!activeStillExists) {
+        userTabState.state.activeTabId = remainingTabs[0].id;
+      }
+
       userTabState.markModified("state.tabs");
+      userTabState.markModified("state.activeTabId");
       await userTabState.save();
     }
 

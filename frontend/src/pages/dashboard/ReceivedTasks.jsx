@@ -249,18 +249,42 @@ const ReceivedTasks = () => {
     setShowTabDeleteConfirmation(true);
   };
 
-  const confirmCloseTab = () => {
+  const confirmCloseTab = async () => {
     if (!tabToDelete) return;
 
     const id = tabToDelete.id;
     let idx = tabs.findIndex((tab) => tab.id === id);
     const newTabs = tabs.filter((tab) => tab.id !== id);
     setTabs(newTabs);
+    const newActiveTabId =
+      activeTabId === id ? newTabs[Math.max(0, idx - 1)].id : activeTabId;
     if (activeTabId === id) {
-      setActiveTabId(newTabs[Math.max(0, idx - 1)].id);
+      setActiveTabId(newActiveTabId);
     }
 
-    toast.success("Tab deleted successfully");
+    // Closing a tab is the only action allowed to remove one, so it has to go
+    // through the explicit deleteTab endpoint. Normal state saves never delete
+    // tabs anymore (they are additive), which keeps saved tabs safe when a
+    // state load fails or another window is out of date.
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/api/users/tabstate/deleteTab`,
+        {
+          method: "DELETE",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${user.token}`,
+          },
+          body: JSON.stringify({ tabKey: "receivedTasks", tabId: id }),
+        },
+      );
+      if (!response.ok) throw new Error("Failed to delete tab");
+      toast.success("Tab deleted successfully");
+    } catch (err) {
+      console.error("Error deleting tab:", err);
+      toast.error("Failed to delete tab");
+    }
+
     setShowTabDeleteConfirmation(false);
     setTabToDelete(null);
   };
@@ -1717,7 +1741,7 @@ const ReceivedTasks = () => {
     return () => {
       isMounted = false;
     };
-  }, [user]);
+  }, [user?.token]);
 
   // Save tabs and activeTabId to backend whenever they change
   useEffect(() => {
