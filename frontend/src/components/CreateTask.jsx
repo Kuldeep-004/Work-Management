@@ -45,6 +45,7 @@ const CreateTask = ({
   });
   const [selectedUsers, setSelectedUsers] = useState([]);
   const [selectedGuides, setSelectedGuides] = useState([]); // Add selected guides state
+  const [extraGuideUsers, setExtraGuideUsers] = useState([]); // Team Heads from every team (guides only)
   const [selectedAssignedBy, setSelectedAssignedBy] = useState(null); // Add selected assignedBy state
   const [searchTerm, setSearchTerm] = useState("");
   const [guideSearchTerm, setGuideSearchTerm] = useState(""); // Add guide search term
@@ -74,6 +75,38 @@ const CreateTask = ({
       assignedBySearchInputRef.current.focus();
     }
   }, [isAssignedByDropdownOpen]);
+  // Guides may come from any team, so load every Team Head separately.
+  // The regular users list stays team-scoped for assignment.
+  useEffect(() => {
+    const token = loggedInUser?.token;
+    if (!token) {
+      setExtraGuideUsers([]);
+      return;
+    }
+
+    let cancelled = false;
+    const fetchGuideUsers = async () => {
+      try {
+        const response = await fetch(`${API_BASE_URL}/api/users/for-guides`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!cancelled) {
+          setExtraGuideUsers(Array.isArray(data) ? data : []);
+        }
+      } catch (error) {
+        // Keep the existing same-team guide list if this request fails
+        console.error("Error fetching guide users:", error);
+      }
+    };
+
+    fetchGuideUsers();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loggedInUser?.token]);
   const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
   const [clientSearchTerm, setClientSearchTerm] = useState("");
   const modalRef = useRef(null);
@@ -398,7 +431,7 @@ const CreateTask = ({
       const guideIds = guidesRaw.map((g) =>
         typeof g === "string" ? g : g._id,
       );
-      const selectedGuidesData = usersWithCurrent.filter((u) =>
+      const selectedGuidesData = guideUserPool.filter((u) =>
         guideIds.includes(u._id),
       );
       setSelectedGuides(selectedGuidesData);
@@ -539,7 +572,7 @@ const CreateTask = ({
         const guideIds = initialData.guides.map((g) =>
           typeof g === "string" ? g : g._id,
         );
-        const selectedGuidesData = usersWithCurrent.filter((u) =>
+        const selectedGuidesData = guideUserPool.filter((u) =>
           guideIds.includes(u._id),
         );
         setSelectedGuides(selectedGuidesData);
@@ -1110,7 +1143,7 @@ const CreateTask = ({
   };
 
   const handleGuideChange = (userId) => {
-    const user = usersWithCurrent.find((u) => u._id === userId);
+    const user = guideUserPool.find((u) => u._id === userId);
     if (!user) return;
 
     setFormData((prev) => {
@@ -1118,7 +1151,7 @@ const CreateTask = ({
         ? prev.guides.filter((id) => id !== userId)
         : [...prev.guides, userId];
       setSelectedGuides(
-        usersWithCurrent.filter((u) => newGuides.includes(u._id)),
+        guideUserPool.filter((u) => newGuides.includes(u._id)),
       );
       return { ...prev, guides: newGuides };
     });
@@ -1160,6 +1193,38 @@ const CreateTask = ({
     return [loggedInUser, ...users];
   }, [users, loggedInUser]);
 
+  // Guides keep the existing options (same team + self) and additionally
+  // include Team Heads from every team, without duplicates.
+  const guideUserPool = useMemo(() => {
+    if (extraGuideUsers.length === 0) return usersWithCurrent;
+    const knownIds = new Set(usersWithCurrent.map((u) => String(u._id)));
+    const extra = extraGuideUsers.filter(
+      (u) => !knownIds.has(String(u._id)),
+    );
+    return extra.length > 0 ? [...usersWithCurrent, ...extra] : usersWithCurrent;
+  }, [usersWithCurrent, extraGuideUsers]);
+
+  // When editing a task whose guide belongs to another team, show that guide
+  // in the selected list once the cross-team guide list has loaded.
+  useEffect(() => {
+    if (mode !== "edit" || !isOpen || !initialData) return;
+    const guideIds = (
+      Array.isArray(initialData.guides) ? initialData.guides : []
+    ).map((g) => String(typeof g === "string" ? g : g._id));
+    if (guideIds.length === 0) return;
+
+    const fromPool = guideUserPool.filter((u) =>
+      guideIds.includes(String(u._id)),
+    );
+    if (fromPool.length === 0) return;
+
+    setSelectedGuides((prev) => {
+      const prevIds = prev.map((u) => String(u._id)).sort().join(",");
+      const nextIds = fromPool.map((u) => String(u._id)).sort().join(",");
+      return prevIds === nextIds ? prev : fromPool;
+    });
+  }, [guideUserPool, mode, isOpen, initialData]);
+
   // Filter users based on role-based permissions
   const filteredUsers = usersWithCurrent.filter((user) => {
     // First filter by search term
@@ -1170,7 +1235,7 @@ const CreateTask = ({
   });
 
   // Filter guides based on search term
-  const filteredGuides = usersWithCurrent.filter((user) => {
+  const filteredGuides = guideUserPool.filter((user) => {
     const matchesSearch = `${user.firstName} ${user.lastName}`
       .toLowerCase()
       .includes(guideSearchTerm.toLowerCase());

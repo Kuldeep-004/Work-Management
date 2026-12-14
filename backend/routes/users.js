@@ -614,6 +614,25 @@ router.get("/for-task-assignment", protect, async (req, res) => {
   }
 });
 
+// Get Team Heads from every team, used to extend the Guides dropdown.
+// Guides are intentionally NOT limited to the current user's team: a team
+// member may need another team's Team Head to guide their task.
+router.get("/for-guides", protect, async (req, res) => {
+  try {
+    const teamHeads = await User.find({
+      role: "Team Head",
+      isEmailVerified: true,
+      status: "approved",
+      _id: { $ne: req.user._id },
+    }).select("_id firstName lastName email role team photo");
+
+    res.json(teamHeads);
+  } catch (error) {
+    console.error("Error in for-guides:", error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
 // Get per-user, per-tab state
 router.get("/user-tab-state/:tabKey", protect, async (req, res) => {
   try {
